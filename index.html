@@ -1,0 +1,433 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PDF Moodle Render Test</title>
+
+  <style>
+    body { font-family: system-ui, Arial, sans-serif; margin: 16px; }
+    .row { display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin: 10px 0; }
+
+    #status {
+      white-space: pre-wrap;
+      background:#f7f7f7;
+      padding:10px;
+      border-radius:10px;
+      border:1px solid #e5e5e5;
+    }
+
+    table {
+      border-collapse: collapse;
+      width: 100%;
+      margin-top: 12px;
+      table-layout: fixed;
+    }
+
+    th, td {
+      border: 1px solid #ddd;
+      padding: 6px 8px;
+      vertical-align: top;
+      font-size: 13px;
+      line-height: 1.25;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+
+    th { background: #fafafa; font-weight: 650; }
+
+    th:nth-child(1), td:nth-child(1) { width: 7%;  }  /* Page */
+    th:nth-child(2), td:nth-child(2) { width: 22%; }  /* Size */
+    th:nth-child(3), td:nth-child(3) { width: 29%; }  /* Moodle rendering */
+    th:nth-child(4), td:nth-child(4) { width: 21%; }  /* Transparency risk */
+    th:nth-child(5), td:nth-child(5) { width: 21%; }  /* Forms/widgets */
+
+    .ok   { color: #0a7a0a; font-weight: 650; }
+    .bad  { color: #b00020; font-weight: 650; }
+    .warn { color: #8a5a00; font-weight: 650; }
+    .muted { color:#666; }
+
+    .verdict {
+      display: inline-flex;
+      gap: 6px;
+      align-items: flex-start;
+    }
+    .verdict .mark {
+      min-width: 1.2em;
+      text-align: center;
+      font-weight: 800;
+    }
+
+    canvas {
+      border:1px solid #ddd;
+      border-radius: 8px;
+      max-width: 100%;
+      height: auto;
+    }
+
+    .thumbs { display: grid; gap: 12px; margin-top: 12px; }
+    .thumbCard { border:1px solid #e5e5e5; border-radius: 10px; padding: 10px; }
+  </style>
+</head>
+
+<body>
+<h1>PDF Moodle Render Test</h1>
+
+<p class="muted">
+  Checks:
+  • page size (A4 / Letter) + “almost” warnings
+  • PDF.js render (proxy for Moodle viewer)
+  • transparency/mask usage (common cause of “ink disappears” in some LMS pipelines)
+  • form fields/widgets (flattening recommended)
+</p>
+
+<div class="row">
+  <label>
+    Upload PDF:
+    <input id="fileInput" type="file" accept="application/pdf" />
+  </label>
+
+  <label>
+    Render thumbnails:
+    <select id="renderThumbs">
+      <option value="first3">First 3 pages</option>
+      <option value="first1">First page only</option>
+      <option value="none">None</option>
+    </select>
+  </label>
+
+  <button id="scanBtn" disabled>Scan PDF</button>
+</div>
+
+<div id="status">Status: waiting for local scripts to load…</div>
+<div id="results"></div>
+<div id="thumbs" class="thumbs"></div>
+
+<!-- LOCAL pdf.js -->
+<script src="./pdf.min.js"></script>
+
+<script>
+  const THUMB_SCALE = 1.2;
+  const PT_TO_MM = 25.4 / 72;
+
+  const fileInput = document.getElementById("fileInput");
+  const scanBtn = document.getElementById("scanBtn");
+  const statusDiv = document.getElementById("status");
+  const resultsDiv = document.getElementById("results");
+  const thumbsDiv = document.getElementById("thumbs");
+  const renderThumbsSelect = document.getElementById("renderThumbs");
+
+  function setStatus(msg) { statusDiv.textContent = msg; }
+  function clearUI() { resultsDiv.innerHTML = ""; thumbsDiv.innerHTML = ""; }
+  function fmt(n) { return Number(n).toFixed(1); }
+
+  if (!window.pdfjsLib) {
+    setStatus("pdf.js failed to load.\nMake sure ./pdf.min.js is next to index.html and served via http://");
+    throw new Error("pdfjsLib missing");
+  }
+
+  pdfjsLib.GlobalWorkerOptions.workerSrc = "./pdf.worker.min.js";
+
+  let buffer = null;
+  let filename = null;
+
+  fileInput.addEventListener("change", async () => {
+    clearUI();
+    const f = fileInput.files && fileInput.files[0];
+    if (!f) {
+      buffer = null;
+      filename = null;
+      scanBtn.disabled = true;
+      setStatus("No file selected.");
+      return;
+    }
+
+    try {
+      buffer = await f.arrayBuffer();
+      filename = f.name;
+      scanBtn.disabled = false;
+      setStatus(`Loaded "${filename}". Click Scan.`);
+    } catch (e) {
+      buffer = null;
+      filename = null;
+      scanBtn.disabled = true;
+      setStatus(`Failed to read file.\n${e.message}`);
+    }
+  });
+
+  scanBtn.addEventListener("click", () => {
+    if (!buffer) return;
+    scanPdf(buffer);
+  });
+
+  // Size classifier:
+  // ✔ strictTol: accept as A4/Letter
+  // ⚠ nearTol: warn "Almost A4/Letter"
+  function classifyPageSize(w, h) {
+    const strictTol = 3; // mm
+    const nearTol   = 8; // mm
+
+    const targets = [
+      { name: "A4",     w: 210, h: 297 },
+      { name: "Letter", w: 216, h: 279 }
+    ];
+
+    const withinTol = (a, b, tol) => Math.abs(a - b) <= tol;
+
+    function matches(t, tol) {
+      const portrait  = withinTol(w, t.w, tol) && withinTol(h, t.h, tol);
+      const landscape = withinTol(w, t.h, tol) && withinTol(h, t.w, tol);
+      return portrait || landscape;
+    }
+
+    for (const t of targets) if (matches(t, strictTol)) return { level: "ok", label: t.name };
+    for (const t of targets) if (matches(t, nearTol))   return { level: "near", label: `Almost ${t.name}` };
+    return { level: "bad", label: "Non-standard size" };
+  }
+
+  // Heuristic: transparency/mask/group usage can cause “ink disappears” in some converters.
+  // We inspect PDF.js operator list for:
+  // - setGState (graphics state changes: opacity / blend / soft mask often live here)
+  // - beginGroup/endGroup (transparency groups)
+  // - paintImageMaskXObject (explicit masks)
+
+	function analyzeTransparencyHeuristic(opList) {
+	  const OPS = pdfjsLib.OPS;
+	  const fns = opList && opList.fnArray ? opList.fnArray : [];
+
+	  const gStateCount = fns.filter(fn => fn === OPS.setGState).length;
+	  const beginGroupCount = fns.filter(fn => fn === OPS.beginGroup).length;
+	  const endGroupCount = fns.filter(fn => fn === OPS.endGroup).length;
+
+	  const hasImageMask = fns.includes(OPS.paintImageMaskXObject);
+
+	  // Strong signals first
+	  if (hasImageMask) {
+		return {
+		  level: "warn",
+		  mark: "⚠",
+		  text: "Image masks detected. Some LMS converters may drop masked layers."
+		};
+	  }
+
+	  if ((beginGroupCount + endGroupCount) > 0) {
+		return {
+		  level: "warn",
+		  mark: "⚠",
+		  text: `Transparency groups detected (begin/end: ${beginGroupCount}/${endGroupCount}). Flatten/rasterize recommended if ink vanishes.`
+		};
+	  }
+
+	  // setGState alone is a weak signal (often harmless after flattening)
+	  if (gStateCount >= 40) {
+		return {
+		  level: "warn",
+		  mark: "⚠",
+		  text: `Many setGState ops (${gStateCount}). Could indicate compositing-heavy content; flatten/rasterize if Moodle drops ink.`
+		};
+	  }
+
+	  if (gStateCount > 0) {
+		return {
+		  level: "ok",
+		  mark: "✔",
+		  text: `setGState present (${gStateCount}), but no groups/masks detected (usually OK).`
+		};
+	  }
+
+	  return { level: "ok", mark: "✔", text: "No obvious transparency/mask ops detected." };
+	}
+
+
+  async function scanPdf(data) {
+    clearUI();
+    setStatus("Scanning PDF…");
+
+    let pdf;
+    try {
+      pdf = await pdfjsLib.getDocument({ data }).promise;
+    } catch (e) {
+      setStatus(`Failed to open PDF.\n${e.message}`);
+      return;
+    }
+
+    const rows = [];
+
+    for (let p = 1; p <= pdf.numPages; p++) {
+      setStatus(`Scanning page ${p}/${pdf.numPages}…`);
+
+      let page;
+      try {
+        page = await pdf.getPage(p);
+      } catch (e) {
+        rows.push({
+          page: p,
+          sizeHtml: verdictHtml("bad", "✖", "Could not load page"),
+          moodleHtml: verdictHtml("bad", "✖", `Could not load page: ${e.message}`),
+          transHtml: verdictHtml("bad", "✖", "Unknown"),
+          formHtml: verdictHtml("bad", "✖", "Unknown")
+        });
+        continue;
+      }
+
+      // --- SIZE ---
+      const vp = page.getViewport({ scale: 1 });
+      const w = vp.width * PT_TO_MM;
+      const h = vp.height * PT_TO_MM;
+      const sizeInfo = classifyPageSize(w, h);
+
+      const sizeMark  = (sizeInfo.level === "ok") ? "✔" : (sizeInfo.level === "near") ? "⚠" : "✖";
+      const sizeClass = (sizeInfo.level === "ok") ? "ok" : (sizeInfo.level === "near") ? "warn" : "bad";
+      const sizeText  = `${fmt(w)} × ${fmt(h)} mm (${sizeInfo.label})`;
+
+      // --- TEXT NOTE (used only inside Moodle text) ---
+      let hasText = false;
+      try {
+        const tc = await page.getTextContent();
+        hasText = (tc.items && tc.items.length > 0);
+      } catch {}
+
+      // --- FORMS/WIDGETS ---
+      let annots = [];
+      try {
+        annots = await page.getAnnotations({ intent: "display" });
+      } catch {
+        annots = [];
+      }
+      const hasWidget = annots.some(a => (a.subtype || "").toLowerCase() === "widget");
+
+      const formVerdict = hasWidget
+        ? { level: "warn", mark: "⚠", text: "Form fields detected (Widget annotations). Flatten recommended." }
+        : { level: "ok",   mark: "✔", text: (annots.length ? `${annots.length} annotation(s), no widgets.` : "No form fields detected.") };
+
+      // --- RENDER TEST (proxy for Moodle viewer success) ---
+      let renderOk = true;
+      let renderErr = "";
+      try {
+        const off = document.createElement("canvas");
+        const ctx = off.getContext("2d", { alpha: false });
+        const rvp = page.getViewport({ scale: 0.35 });
+        off.width = Math.max(1, Math.floor(rvp.width));
+        off.height = Math.max(1, Math.floor(rvp.height));
+        await page.render({ canvasContext: ctx, viewport: rvp }).promise;
+      } catch (e) {
+        renderOk = false;
+        renderErr = e && e.message ? e.message : String(e);
+      }
+
+      let moodleMark = "✔";
+      let moodleClass = "ok";
+      let moodleText = "Renders in PDF.js (likely OK in Moodle viewer).";
+
+      if (!renderOk) {
+        moodleMark = "✖";
+        moodleClass = "bad";
+        moodleText = "PDF.js render failed — Moodle may fail too.";
+        if (renderErr) moodleText += ` Error: ${renderErr}`;
+      } else if (hasWidget) {
+        moodleMark = "⚠";
+        moodleClass = "warn";
+        moodleText = "Renders in PDF.js, but has form fields — flatten recommended (Moodle pipelines may drop layers).";
+      }
+
+      moodleText += hasText ? " Selectable text present." : " No selectable text (possibly scanned/handwritten).";
+
+      // --- TRANSPARENCY/MASK HEURISTIC ---
+      let transVerdict = { level: "muted", mark: "—", text: "Could not analyze operator list." };
+      try {
+        const opList = await page.getOperatorList();
+        transVerdict = analyzeTransparencyHeuristic(opList);
+      } catch {
+        // keep default
+      }
+
+      rows.push({
+        page: p,
+        sizeHtml: verdictHtml(sizeClass, sizeMark, sizeText),
+        moodleHtml: verdictHtml(moodleClass, moodleMark, moodleText),
+        transHtml: verdictHtml(transVerdict.level === "muted" ? "warn" : transVerdict.level, transVerdict.mark, transVerdict.text),
+        formHtml: verdictHtml(formVerdict.level, formVerdict.mark, formVerdict.text)
+      });
+    }
+
+    setStatus(`Scan complete: ${filename || "PDF"}`);
+    resultsDiv.innerHTML = renderTable(rows);
+
+    // Thumbnails
+    const mode = renderThumbsSelect.value;
+    const count = (mode === "first1") ? 1 : (mode === "first3") ? Math.min(3, pdf.numPages) : 0;
+    for (let i = 1; i <= count; i++) await renderThumb(pdf, i);
+  }
+
+  function verdictHtml(cls, mark, text) {
+    return `
+      <span class="verdict ${cls}">
+        <span class="mark">${escapeHtml(mark)}</span>
+        ${escapeHtml(text)}
+      </span>
+    `;
+  }
+
+  function renderTable(rows) {
+    return `
+      <table>
+        <thead>
+          <tr>
+            <th>Page</th>
+            <th>Size</th>
+            <th>Moodle rendering</th>
+            <th>Transparency / masks</th>
+            <th>Forms / widgets</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rows.map(r => `
+            <tr>
+              <td>${r.page}</td>
+              <td>${r.sizeHtml}</td>
+              <td>${r.moodleHtml}</td>
+              <td>${r.transHtml}</td>
+              <td>${r.formHtml}</td>
+            </tr>
+          `).join("")}
+        </tbody>
+      </table>
+    `;
+  }
+
+  async function renderThumb(pdf, p) {
+    let page;
+    try { page = await pdf.getPage(p); } catch { return; }
+
+    const vp = page.getViewport({ scale: THUMB_SCALE });
+
+    const card = document.createElement("div");
+    card.className = "thumbCard";
+    card.innerHTML = `<strong>Page ${p}</strong>`;
+
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.ceil(vp.width);
+    canvas.height = Math.ceil(vp.height);
+
+    await page.render({
+      canvasContext: canvas.getContext("2d"),
+      viewport: vp
+    }).promise;
+
+    card.appendChild(canvas);
+    thumbsDiv.appendChild(card);
+  }
+
+  function escapeHtml(s) {
+    return String(s)
+      .replaceAll("&","&amp;")
+      .replaceAll("<","&lt;")
+      .replaceAll(">","&gt;")
+      .replaceAll('"',"&quot;")
+      .replaceAll("'","&#39;");
+  }
+</script>
+
+</body>
+</html>
+
